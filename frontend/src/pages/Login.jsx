@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { LogIn, KeyRound, UserCircle2, ArrowRight } from 'lucide-react';
+import { LogIn, KeyRound, UserCircle2, ArrowRight, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../auth';
 import Logo from '../components/Logo';
 
@@ -11,10 +11,12 @@ const SPECIMEN = [
 ];
 
 export default function Login() {
-  const { login } = useAuth();
+  const { login, completeMfaLogin } = useAuth();
   const navigate = useNavigate();
   const [employeeId, setEmployeeId] = useState('');
   const [pin, setPin] = useState('');
+  const [mfaToken, setMfaToken] = useState(null); // short-lived challenge; code entry shown next
+  const [code, setCode] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -27,10 +29,33 @@ export default function Login() {
     }
     setLoading(true);
     try {
-      await login(employeeId.trim(), pin);
+      const res = await login(employeeId.trim(), pin);
+      if (res && res.mfa_required) {
+        setMfaToken(res.mfa_token);
+        setCode('');
+        return;
+      }
       navigate('/');
     } catch (err) {
       setError(err.message || 'Sign in failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const submitMfa = async (e) => {
+    e.preventDefault();
+    setError('');
+    if (!/^\d{6}$/.test(code)) {
+      setError('Enter the 6-digit code from your authenticator app.');
+      return;
+    }
+    setLoading(true);
+    try {
+      await completeMfaLogin(mfaToken, code);
+      navigate('/');
+    } catch (err) {
+      setError(err.message || 'Invalid code.');
     } finally {
       setLoading(false);
     }
@@ -88,6 +113,7 @@ export default function Login() {
 
           {error && <div className="login-error">{error}</div>}
 
+          {!mfaToken && (
           <form onSubmit={submit}>
             <div className="field">
               <label htmlFor="eid">Employee ID</label>
@@ -128,6 +154,38 @@ export default function Login() {
               {loading ? 'Signing you in…' : <>Sign in <ArrowRight size={16} /></>}
             </button>
           </form>
+          )}
+
+          {mfaToken && (
+          <form onSubmit={submitMfa}>
+            <div className="field">
+              <label htmlFor="mfa-code">Authentication code</label>
+              <div className="row-search" style={{ height: 43 }}>
+                <ShieldCheck size={17} className="search-icon" />
+                <input
+                  id="mfa-code"
+                  className="input"
+                  style={{ border: 'none', padding: 0, height: 'auto', background: 'transparent', letterSpacing: 6, fontSize: 18 }}
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  placeholder="······"
+                  value={code}
+                  onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  autoFocus
+                />
+              </div>
+              <div className="login-foot" style={{ marginTop: 8, textAlign: 'left' }}>Enter the 6-digit code from your authenticator app.</div>
+            </div>
+            <button className="btn btn-primary" type="submit" style={{ width: '100%', justifyContent: 'center', height: 44, fontSize: 14.5 }} disabled={loading}>
+              {loading ? 'Verifying…' : <>Verify & sign in <ArrowRight size={16} /></>}
+            </button>
+            <button type="button" className="btn btn-ghost" style={{ width: '100%', justifyContent: 'center', marginTop: 8 }}
+              onClick={() => { setMfaToken(null); setCode(''); setError(''); }}>
+              ← Back to sign in
+            </button>
+          </form>
+          )}
 
           <div className="login-hint">
             <div className="hint-title">Demo access</div>

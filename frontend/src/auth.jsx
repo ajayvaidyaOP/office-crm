@@ -27,11 +27,27 @@ export function AuthProvider({ children }) {
     return () => window.removeEventListener('crm:unauthorized', onUnauthorized);
   }, []);
 
+  // Credentials step; resolves with either an employee (signed in) or
+  // { mfa_required: true, mfa_token } when the account has MFA enabled.
   const login = useCallback(async (employeeId, pin) => {
-    const { token, employee } = await api.login(employeeId, pin);
-    if (token) tokenStore.set(token);
-    setEmployee(employee);
-    return employee;
+    const res = await api.login(employeeId, pin);
+    if (res.mfa_required) return res;
+    if (res.token) tokenStore.set(res.token);
+    setEmployee(res.employee);
+    return res.employee;
+  }, []);
+
+  const completeMfaLogin = useCallback(async (mfaToken, code) => {
+    const res = await api.mfaVerify(mfaToken, code);
+    if (res.token) tokenStore.set(res.token);
+    setEmployee(res.employee);
+    return res.employee;
+  }, []);
+
+  const logoutAll = useCallback(async () => {
+    try { await api.logoutAll(); } catch (_) { /* revoke is server-side; local state clears regardless */ }
+    tokenStore.clear();
+    setEmployee(null);
   }, []);
 
   const logout = useCallback(() => {
@@ -48,7 +64,7 @@ export function AuthProvider({ children }) {
   }, []);
 
   return (
-    <AuthContext.Provider value={{ employee, loading, login, logout, refresh, setEmployee }}>
+    <AuthContext.Provider value={{ employee, loading, login, completeMfaLogin, logout, logoutAll, refresh, setEmployee }}>
       {children}
     </AuthContext.Provider>
   );

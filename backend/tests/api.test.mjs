@@ -10,7 +10,12 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const { generateTOTP } = require('../totp.js');
 
+const BACKEND_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = 3471;
 const BASE = `http://127.0.0.1:${PORT}`;
 
@@ -32,7 +37,8 @@ const login = async (employeeId, pin) => {
 
 before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'office-crm-test-'));
-  child = spawn(process.execPath, ['server/index.js'], {
+  child = spawn(process.execPath, ['index.js'], {
+    cwd: BACKEND_DIR,
     env: {
       ...process.env,
       PORT: String(PORT),
@@ -40,6 +46,7 @@ before(async () => {
       OFFICE_CRM_DATA: path.join(tmpDir, 'data'),
       JWT_SECRET: 'test-secret-not-for-production',
       OFFICE_CRM_EMAIL_TRANSPORT: 'json',
+      OFFICE_CRM_INBOUND_TOKEN: 'test-inbound-token-123',
     },
     stdio: 'ignore',
   });
@@ -449,4 +456,214 @@ test('calendar reschedule semantics: PATCH task due_date and deal close_date per
 
   await fetch(BASE + `/api/tasks/${task.id}`, { method: 'DELETE', headers: auth(adminToken) });
   await fetch(BASE + `/api/deals/${deal.id}`, { method: 'DELETE', headers: auth(adminToken) });
+});
+
+test('logout-all revokes only that account’s sessions', async () => {
+  const created = await postJson('/api/employees', { name: 'Revoke Person', role: 'employee' }, adminToken);
+  assert.equal(created.status, 201);
+  const creds = (await j(created)).credentials;
+  const l = await login(creds.employeeId, creds.pin);
+  const t1 = l.body.token;
+  const before = await fetch(BASE + '/api/auth/me', { headers: auth(t1) });
+  assert.equal(before.status, 200);
+  await postJson('/api/auth/logout-all', {}, t1);
+  const afterLogout = await fetch(BASE + '/api/auth/me', { headers: auth(t1) });
+  assert.equal(afterLogout.status, 401);
+  const adminMe = await fetch(BASE + '/api/auth/me', { headers: auth(adminToken) });
+  assert.equal(adminMe.status, 200);
+});
+
+test('MFA: enroll → enable → login requires code → verify → disable', async () => {
+  const created = await postJson('/api/employees', { name: 'MFA Person', role: 'employee' }, adminToken);
+  assert.equal(created.status, 201);
+  const creds = (await j(created)).credentials;
+
+  const first = await login(creds.employeeId, creds.pin);
+  assert.equal(first.status, 200);
+  assert.ok(first.body.token);
+
+  const enroll = await postJson('/api/auth/mfa/enroll', {}, first.body.token);
+  assert.equal(enroll.status, 200);
+  const { secret, otpauth, qr } = await j(enroll);
+  assert.ok(secret && otpauth.startsWith('otpauth://totp/') && qr.startsWith('data:image/png'));
+
+  const bad = await postJson('/api/auth/mfa/enable', { code: '000000' }, first.body.token);
+  // 000000 is (astronomically likely) not the live code — enabling with a wrong code must fail.
+  assert.ok([401, 400].includes(bad.status));
+
+  const enable = await postJson('/api/auth/mfa/enable', { code: generateTOTP(secret) }, first.body.token);
+  assert.equal(enable.status, 200);
+
+  // PIN alone no longer yields a session.
+  const challenged = await login(creds.employeeId, creds.pin);
+  assert.equal(challenged.status, 200);
+  assert.equal(challenged.body.mfa_required, true);
+  assert.ok(!challenged.body.token);
+
+  const verify = await postJson('/api/auth/mfa/verify', { mfa_token: challenged.body.mfa_token, code: generateTOTP(secret) });
+  assert.equal(verify.status, 200);
+  const session = (await j(verify));
+  assert.ok(session.token);
+
+  // Disabling requires the PIN — a wrong one is rejected.
+  const wrongPin = await postJson('/api/auth/mfa/disable', { pin: '0000' }, session.token);
+  assert.equal(wrongPin.status, 400);
+  const disable = await postJson('/api/auth/mfa/disable', { pin: creds.pin }, session.token);
+  assert.equal(disable.status, 200);
+});
+
+test('change-PIN revokes other sessions but keeps the caller signed in', async () => {
+  const created = await postJson('/api/employees', { name: 'Pin Person', role: 'employee' }, adminToken);
+  const creds = (await j(created)).credentials;
+  const l = await login(creds.employeeId, creds.pin);
+  const oldToken = l.body.token;
+  const change = await postJson('/api/auth/change-pin', { currentPin: creds.pin, newPin: '654321' }, oldToken);
+  assert.equal(change.status, 200);
+  const fresh = (await j(change));
+  assert.ok(fresh.token, 'change-pin returns a fresh token');
+  const stale = await fetch(BASE + '/api/auth/me', { headers: auth(oldToken) });
+  assert.equal(stale.status, 401, 'old token revoked');
+  const alive = await fetch(BASE + '/api/auth/me', { headers: auth(fresh.token) });
+  assert.equal(alive.status, 200, 'caller session survives');
+});
+
+test('custom fields: admin-only defs, validation, CSV export column', async () => {
+  const denied = await postJson('/api/custom-fields', { key: 'tier', label: 'Tier', type: 'select', options: ['Gold', 'Silver'] }, memberToken);
+  assert.equal(denied.status, 403);
+
+  const create = await postJson('/api/custom-fields', { entity: 'contact', key: 'tier', label: 'Tier', type: 'select', options: ['Gold', 'Silver'] }, adminToken);
+  assert.equal(create.status, 201);
+  const field = (await j(create)).field;
+
+  const ok = await postJson('/api/contacts', { name: 'Tier Person', email: 'tierperson@example.test', custom_fields: { tier: 'Gold' } }, adminToken);
+  assert.equal(ok.status, 201);
+  const contact = (await j(ok)).contact;
+  assert.equal(contact.custom_fields.tier, 'Gold');
+
+  const badValue = await postJson('/api/contacts', { name: 'Tier Bad', custom_fields: { tier: 'Platinum' } }, adminToken);
+  assert.equal(badValue.status, 400);
+  const unknownKey = await postJson('/api/contacts', { name: 'Tier Bad2', custom_fields: { nonsense: 'x' } }, adminToken);
+  assert.equal(unknownKey.status, 400);
+
+  const csvRes = await fetch(BASE + '/api/export/contacts.csv', { headers: auth(adminToken) });
+  const csvText = await csvRes.text();
+  assert.ok(csvText.includes('Tier'), 'export carries the custom field label');
+
+  const del = await fetch(BASE + `/api/custom-fields/${field.id}`, { method: 'DELETE', headers: auth(adminToken) });
+  assert.equal(del.status, 200);
+  await fetch(BASE + `/api/contacts/${contact.id}`, { method: 'DELETE', headers: auth(adminToken) });
+});
+
+test('audit chain verifies from genesis (admin only)', async () => {
+  const denied = await fetch(BASE + '/api/audit/verify', { headers: auth(memberToken) });
+  assert.equal(denied.status, 403);
+  const res = await fetch(BASE + '/api/audit/verify', { headers: auth(adminToken) });
+  assert.equal(res.status, 200);
+  const body = await j(res);
+  assert.equal(body.ok, true, `chain broken at ${body.brokenAt}: ${body.reason}`);
+  assert.ok(body.checked > 0);
+});
+
+test('gdpr export returns the caller’s own data', async () => {
+  const res = await fetch(BASE + '/api/gdpr/export', { headers: auth(memberToken) });
+  assert.equal(res.status, 200);
+  const body = await j(res);
+  assert.equal(body.employee.employee_id, 'EMP001');
+  for (const key of ['assigned_tasks', 'created_tasks', 'activities', 'notifications', 'chat_messages']) {
+    assert.ok(Array.isArray(body[key]), `export includes ${key}`);
+  }
+});
+
+test('gdpr anonymize erases contact PII (admin only)', async () => {
+  const created = await postJson('/api/contacts', { name: 'Secret Person', email: 'secret-person@example.test', phone: '+1 555 0100', notes: 'private note', custom_fields: {} }, adminToken);
+  const contact = (await j(created)).contact;
+
+  const denied = await fetch(BASE + `/api/contacts/${contact.id}/anonymize`, { method: 'POST', headers: auth(memberToken) });
+  assert.equal(denied.status, 403);
+
+  const anon = await fetch(BASE + `/api/contacts/${contact.id}/anonymize`, { method: 'POST', headers: auth(adminToken) });
+  assert.equal(anon.status, 200);
+
+  const list = await j(await fetch(BASE + '/api/contacts?search=Anonymized', { headers: auth(adminToken) }));
+  const found = list.contacts.find((c) => c.id === contact.id);
+  assert.equal(found.name, 'Anonymized contact');
+  assert.equal(found.email, null);
+  assert.equal(found.phone, null);
+  assert.equal(found.notes, null);
+});
+
+test('metrics endpoint is admin-only and reports shape', async () => {
+  const denied = await fetch(BASE + '/api/metrics', { headers: auth(memberToken) });
+  assert.equal(denied.status, 403);
+  const res = await fetch(BASE + '/api/metrics', { headers: auth(adminToken) });
+  assert.equal(res.status, 200);
+  const body = await j(res);
+  assert.ok(body.counts.employees >= 2);
+  assert.ok(body.schema_version >= 7);
+  assert.ok(body.uptime_seconds >= 0);
+});
+
+test('inbound email webhook authenticates, matches contact, logs activity', async () => {
+  const created = await postJson('/api/contacts', { name: 'Mail Person', email: 'mailperson@example.test' }, adminToken);
+  assert.equal(created.status, 201);
+
+  const wrong = await fetch(BASE + '/api/inbound/email', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Inbound-Token': 'definitely-wrong-token' },
+    body: JSON.stringify({ from: 'mailperson@example.test', subject: 'Pricing?', text: 'please send pricing' }),
+  });
+  assert.equal(wrong.status, 401);
+
+  const res = await fetch(BASE + '/api/inbound/email', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Inbound-Token': 'test-inbound-token-123' },
+    body: JSON.stringify({ from: 'mailperson@example.test', subject: 'Pricing?', text: 'please send pricing' }),
+  });
+  assert.equal(res.status, 201);
+  const body = await j(res);
+  assert.equal(body.matched, true);
+  assert.equal(body.contact_id, (await j(created)).contact.id);
+
+  const tl = JSON.stringify(await j(await fetch(BASE + `/api/contacts/${body.contact_id}/timeline`, { headers: auth(adminToken) })));
+  assert.ok(tl.includes('Inbound email'), 'timeline records the inbound mail');
+});
+
+test('MFA recovery codes: one-time login, code is consumed, status tracks remaining', async () => {
+  const created = await postJson('/api/employees', { name: 'Recovery Person', role: 'employee' }, adminToken);
+  const creds = (await j(created)).credentials;
+  const first = await login(creds.employeeId, creds.pin);
+  const enroll = await postJson('/api/auth/mfa/enroll', {}, first.body.token);
+  const { secret } = await j(enroll);
+  const enable = await postJson('/api/auth/mfa/enable', { code: generateTOTP(secret) }, first.body.token);
+  assert.equal(enable.status, 200);
+  const codes = (await j(enable)).recovery_codes;
+  assert.equal(codes.length, 8);
+
+  const challenged = await login(creds.employeeId, creds.pin);
+  assert.equal(challenged.body.mfa_required, true);
+  const v1 = await postJson('/api/auth/mfa/verify', { mfa_token: challenged.body.mfa_token, code: codes[0] });
+  assert.equal(v1.status, 200);
+  const used = (await j(v1));
+  assert.equal(used.recovery_used, true);
+  assert.equal(used.recovery_remaining, 7);
+
+  // The same code cannot be used twice.
+  const challenged2 = await login(creds.employeeId, creds.pin);
+  const v2 = await postJson('/api/auth/mfa/verify', { mfa_token: challenged2.body.mfa_token, code: codes[0] });
+  assert.equal(v2.status, 401);
+
+  const status = await fetch(BASE + '/api/auth/mfa/status', { headers: auth(used.token) });
+  assert.equal((await j(status)).recovery_remaining, 7);
+
+  // Regenerating mints a fresh set and invalidates the old ones.
+  const regen = await postJson('/api/auth/mfa/recovery-codes', {}, used.token);
+  assert.equal(regen.status, 200);
+  const fresh = (await j(regen)).recovery_codes;
+  assert.equal(fresh.length, 8);
+  const challenged3 = await login(creds.employeeId, creds.pin);
+  const v3 = await postJson('/api/auth/mfa/verify', { mfa_token: challenged3.body.mfa_token, code: codes[1] });
+  assert.equal(v3.status, 401, 'old set invalidated after regenerate');
+  const challenged4 = await login(creds.employeeId, creds.pin);
+  const v4 = await postJson('/api/auth/mfa/verify', { mfa_token: challenged4.body.mfa_token, code: fresh[0] });
+  assert.equal(v4.status, 200, 'fresh code works');
 });

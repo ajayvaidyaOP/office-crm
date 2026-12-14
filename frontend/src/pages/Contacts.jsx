@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Search, Plus, Pencil, Trash2, Mail, Phone, Building2, Tag, StickyNote, Download, Upload, CalendarClock, Paperclip, GitMerge, Send } from 'lucide-react';
+import { Search, Plus, Pencil, Trash2, Mail, Phone, Building2, Tag, StickyNote, Download, Upload, CalendarClock, Paperclip, GitMerge, Send, Eraser } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../auth';
 import { Avatar, Badge, Spinner, Modal, EmptyState, CONTACT_TONE, Skeleton } from '../components/ui';
@@ -77,6 +77,7 @@ export default function Contacts() {
   const [dupeBusy, setDupeBusy] = useState(false);
   const [emailModal, setEmailModal] = useState(null); // null | {subject, text}
   const [sendingEmail, setSendingEmail] = useState(false);
+  const [cfDefs, setCfDefs] = useState([]);
   const isAdmin = employee?.role === 'admin';
   const isViewer = isViewerRole(employee?.role);
   const fileRef = useRef(null);
@@ -188,18 +189,22 @@ export default function Contacts() {
   };
 
   useEffect(() => {
+    api.customFields('contact').then((r) => setCfDefs(r.fields || [])).catch(() => setCfDefs([]));
+  }, []);
+
+  useEffect(() => {
     if (!selectedId && contacts.length) setSelectedId(contacts[0].id);
   }, [contacts]); // eslint-disable-line
 
   const selected = contacts.find((c) => c.id === selectedId) || null;
 
   const openCreate = () => {
-    setForm({ name: '', company: '', email: '', phone: '', status: 'lead', owner_id: employee.id, tags: '', notes: '' });
+    setForm({ name: '', company: '', email: '', phone: '', status: 'lead', owner_id: employee.id, tags: '', notes: '', custom_fields: {} });
     setError('');
     setModal('create');
   };
   const openEdit = (c) => {
-    setForm({ ...c, owner_id: c.owner_id || '', tags: c.tags || '', notes: c.notes || '' });
+    setForm({ ...c, owner_id: c.owner_id || '', tags: c.tags || '', notes: c.notes || '', custom_fields: { ...(c.custom_fields || {}) } });
     setError('');
     setModal('edit');
   };
@@ -212,6 +217,7 @@ export default function Contacts() {
       const payload = {
         name: form.name, company: form.company, email: form.email, phone: form.phone,
         status: form.status, owner_id: form.owner_id || null, tags: form.tags, notes: form.notes,
+        custom_fields: form.custom_fields || {},
       };
       if (modal === 'create') await api.createContact(payload);
       else await api.updateContact(selected.id, payload);
@@ -221,6 +227,17 @@ export default function Contacts() {
       setError(err.message);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const anonymize = async (c) => {
+    if (!window.confirm(`Anonymize "${c.name}"? Erases name, company, email, phone, tags, notes, custom fields + their attachment files. Commercial history (deals) is kept but unlinked. This cannot be undone.`)) return;
+    try {
+      await api.anonymizeContact(c.id);
+      setSelectedId(null);
+      await load();
+    } catch (err) {
+      setError(err.message);
     }
   };
 
@@ -435,6 +452,7 @@ export default function Contacts() {
                   {!isViewer && <button className="btn btn-sm" onClick={() => setEmailModal({ subject: '', text: '' })} title={selected.email ? `Email ${selected.email}` : 'No email on file'} disabled={!selected.email}><Send size={14} /> Email</button>}
                   {!isViewer && <button className="btn btn-sm" onClick={() => openEdit(selected)}><Pencil size={14} /> Edit</button>}
                   {!isViewer && <button className="btn btn-sm btn-danger" onClick={() => remove(selected)}><Trash2 size={14} /></button>}
+                  {isAdmin && <button className="btn btn-sm btn-danger" title="GDPR erasure: wipe this contact's personal data" onClick={() => anonymize(selected)}><Eraser size={14} /></button>}
                 </div>
               </div>
 
@@ -456,6 +474,24 @@ export default function Contacts() {
                   <span className="kv-value">{ownerName(selected.owner_id)}</span>
                 </div>
               </div>
+
+              {cfDefs.length > 0 && selected.custom_fields && Object.keys(selected.custom_fields).length > 0 && (
+                <>
+                  <div className="detail-section-title">Custom fields</div>
+                  <div className="kv">
+                    {cfDefs.map((def) => {
+                      const v = selected.custom_fields[def.key];
+                      if (v === null || v === undefined || v === '') return null;
+                      return (
+                        <div className="kv-item" key={def.key}>
+                          <span className="kv-label">{def.label}</span>
+                          <span className="kv-value">{String(v)}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
 
               {selected.tags && (
                 <>
@@ -529,6 +565,32 @@ export default function Contacts() {
           <label>Tags (comma separated)</label>
           <input className="input" value={form.tags || ''} onChange={(e) => setForm({ ...form, tags: e.target.value })} placeholder="vip, enterprise" />
         </div>
+        {cfDefs.length > 0 && (
+          <>
+            <div className="detail-section-title" style={{ marginTop: 4 }}>Custom fields</div>
+            {cfDefs.map((def) => {
+              const value = (form.custom_fields && form.custom_fields[def.key]) ?? '';
+              const setVal = (v) => setForm({ ...form, custom_fields: { ...(form.custom_fields || {}), [def.key]: v === '' ? null : v } });
+              return (
+                <div className="field" key={def.key}>
+                  <label>{def.label}{def.required ? ' *' : ''}</label>
+                  {def.type === 'select' ? (
+                    <select className="input" value={value} onChange={(e) => setVal(e.target.value)}>
+                      <option value="">—</option>
+                      {(def.options || []).map((o) => <option key={o} value={o}>{o}</option>)}
+                    </select>
+                  ) : def.type === 'number' ? (
+                    <input className="input" type="number" step="any" value={value} onChange={(e) => setVal(e.target.value)} />
+                  ) : def.type === 'date' ? (
+                    <input className="input" type="date" value={value} onChange={(e) => setVal(e.target.value)} />
+                  ) : (
+                    <input className="input" value={value} onChange={(e) => setVal(e.target.value)} />
+                  )}
+                </div>
+              );
+            })}
+          </>
+        )}
         <div className="field">
           <label>Notes</label>
           <textarea value={form.notes || ''} onChange={(e) => setForm({ ...form, notes: e.target.value })} />

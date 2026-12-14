@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
-import { KeyRound, User as UserIcon, CheckCircle2, ShieldCheck } from 'lucide-react';
+import { KeyRound, User as UserIcon, CheckCircle2, ShieldCheck, FileDown } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
-import { api } from '../api';
+import { api, tokenStore } from '../api';
 import { useAuth } from '../auth';
 import { Avatar, Badge } from '../components/ui';
 import Integrations from '../components/Integrations';
+import SecurityMfa from '../components/SecurityMfa';
+import CustomFieldsAdmin from '../components/CustomFieldsAdmin';
 
 export default function Settings() {
   const { employee } = useAuth();
@@ -23,8 +25,10 @@ export default function Settings() {
     if (newPin !== confirm) { setErr('New PIN and confirmation do not match.'); return; }
     setSaving(true);
     try {
-      await api.changePin(currentPin, newPin);
-      setMsg('Your PIN was updated successfully.');
+      const res = await api.changePin(currentPin, newPin);
+      // PIN change revokes every other session — keep THIS one alive.
+      if (res.token) tokenStore.set(res.token);
+      setMsg('Your PIN was updated. All other sessions were signed out.');
       setCurrentPin(''); setNewPin(''); setConfirm('');
     } catch (error) {
       setErr(error.message);
@@ -72,6 +76,18 @@ export default function Settings() {
         </div>
 
         {employee?.role === 'admin' && <Integrations />}
+        {employee?.role === 'admin' && <CustomFieldsAdmin />}
+        <SecurityMfa />
+
+        <div className="card">
+          <div className="card-head"><span className="card-title"><FileDown size={15} style={{ verticalAlign: -2 }} /> Your data</span></div>
+          <div className="card-body">
+            <p className="muted" style={{ marginTop: 0, lineHeight: 1.6 }}>
+              Download a JSON export of everything this workspace stores about you — your profile, tasks, activity, notifications and chat messages.
+            </p>
+            <button className="btn btn-ghost" onClick={() => api.gdprExport().catch((e) => setErr(e.message))}>Export my data</button>
+          </div>
+        </div>
 
         <div className="card">
           <div className="card-head"><span className="card-title"><KeyRound size={15} style={{ verticalAlign: -2 }} /> Change PIN</span></div>

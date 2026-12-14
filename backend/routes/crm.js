@@ -8,6 +8,7 @@ const router = express.Router();
 const { db, addActivity, notify, withTransaction, audit } = require('../db');
 const { authenticate, requireMember } = require('../middleware');
 const { dispatchWebhook } = require('../webhooks');
+const { validateCustomFields, parseStored } = require('../customfields');
 
 const CONTACT_STATUSES = ['lead', 'prospect', 'customer', 'churned'];
 const DEAL_STAGES = ['new', 'contacted', 'qualified', 'proposal', 'won', 'lost'];
@@ -53,18 +54,23 @@ router.get('/contacts', authenticate, (req, res) => {
     )
     .all(...paramsWithCursor, limit + 1);
   const hasMore = rows.length > limit;
-  const page = hasMore ? rows.slice(0, limit) : rows;
+  const page = (hasMore ? rows.slice(0, limit) : rows).map((c) => ({
+    ...c,
+    custom_fields: parseStored(c.custom_fields),
+  }));
   res.json({ contacts: page, total, nextCursor: hasMore ? page[page.length - 1].id : null });
 });
 
 router.post('/contacts', authenticate, requireMember, (req, res) => {
-  const { name, company, email, phone, status, tags, notes, owner_id } = req.body || {};
+  const { name, company, email, phone, status, tags, notes, owner_id, custom_fields } = req.body || {};
   if (!name || !name.trim()) return res.status(400).json({ error: 'Contact name is required.' });
   const safeStatus = CONTACT_STATUSES.includes(status) ? status : 'lead';
+  const cf = validateCustomFields('contact', custom_fields);
+  if (!cf.ok) return res.status(400).json({ error: cf.error });
   const info = db
     .prepare(
-      `INSERT INTO contacts (name, company, email, phone, owner_id, status, tags, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO contacts (name, company, email, phone, owner_id, status, tags, notes, custom_fields)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       name.trim(),
@@ -74,9 +80,11 @@ router.post('/contacts', authenticate, requireMember, (req, res) => {
       owner_id ? Number(owner_id) : req.employee.id,
       safeStatus,
       tags || null,
-      notes || null
+      notes || null,
+      cf.values ? JSON.stringify(cf.values) : null
     );
   const created = db.prepare('SELECT * FROM contacts WHERE id = ?').get(info.lastInsertRowid);
+  created.custom_fields = parseStored(created.custom_fields);
   addActivity('contact', `${req.employee.name} added contact ${created.name}`, req.employee.id, created.id);
   audit(req.employee, 'contact.create', 'contact', created.id, created.name);
   dispatchWebhook('contact_created', { id: created.id, name: created.name, email: created.email, company: created.company });
@@ -96,12 +104,20 @@ router.patch('/contacts/:id', authenticate, requireMember, (req, res) => {
   const tags = b.tags !== undefined ? (b.tags || null) : existing.tags;
   const notes = b.notes !== undefined ? (b.notes || null) : existing.notes;
   const owner_id = b.owner_id !== undefined ? (b.owner_id ? Number(b.owner_id) : null) : existing.owner_id;
+  let custom_fields = existing.custom_fields;
+  if (b.custom_fields !== undefined) {
+    const cf = validateCustomFields('contact', b.custom_fields);
+    if (!cf.ok) return res.status(400).json({ error: cf.error });
+    custom_fields = cf.values ? JSON.stringify(cf.values) : null;
+  }
   db.prepare(
-    `UPDATE contacts SET name=?, company=?, email=?, phone=?, status=?, tags=?, notes=?, owner_id=? WHERE id=?`
-  ).run(name, company, email, phone, status, tags, notes, owner_id, id);
+    `UPDATE contacts SET name=?, company=?, email=?, phone=?, status=?, tags=?, notes=?, owner_id=?, custom_fields=? WHERE id=?`
+  ).run(name, company, email, phone, status, tags, notes, owner_id, custom_fields, id);
   addActivity('contact', `${req.employee.name} updated contact ${name}`, req.employee.id, id);
   audit(req.employee, 'contact.update', 'contact', id, `fields: ${Object.keys(b).join(',')}`);
-  res.json({ contact: db.prepare('SELECT * FROM contacts WHERE id = ?').get(id) });
+  const updated = db.prepare('SELECT * FROM contacts WHERE id = ?').get(id);
+  updated.custom_fields = parseStored(updated.custom_fields);
+  res.json({ contact: updated });
 });
 
 router.delete('/contacts/:id', authenticate, requireMember, (req, res) => {

@@ -1,7 +1,7 @@
 /**
  * Admin audit log — immutable record of who changed what. Admin-only read.
  * Cursor-paginated (newest first). Entries are written by the instrumented
- * routes via `audit()` in server/db.js.
+ * routes via `audit()` in db.js.
  */
 const express = require('express');
 const router = express.Router();
@@ -24,6 +24,12 @@ router.get('/audit', authenticate, requireRole('admin'), (req, res) => {
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
   res.json({ entries: page, nextCursor: hasMore ? page[page.length - 1].id : null });
+});
+
+// GET /api/audit/verify — recompute the hash chain from genesis; admin-only.
+router.get('/audit/verify', authenticate, requireRole('admin'), (req, res) => {
+  const { verifyAuditChain } = require('../db');
+  res.json(verifyAuditChain());
 });
 
 module.exports = router;

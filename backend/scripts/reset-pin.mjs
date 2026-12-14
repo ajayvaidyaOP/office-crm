@@ -23,7 +23,7 @@ if (!/^\d{4,8}$/.test(pin)) {
   process.exit(2);
 }
 
-const { initDb, db, audit } = require('../server/db');
+const { initDb, db, audit } = require('../db');
 (async () => {
   await initDb();
   const employee = db.prepare('SELECT id, name, employee_id FROM employees WHERE employee_id = ?').get(employeeId);
@@ -31,7 +31,7 @@ const { initDb, db, audit } = require('../server/db');
     console.error(`No such employee: ${employeeId}`);
     process.exit(1);
   }
-  db.prepare('UPDATE employees SET pin_hash = ? WHERE id = ?').run(bcrypt.hashSync(pin, 10), employee.id);
+  db.prepare('UPDATE employees SET pin_hash = ?, token_version = token_version + 1 WHERE id = ?').run(bcrypt.hashSync(pin, 10), employee.id);
   audit('cli', 'auth.reset_pin', 'employee', employee.id, `${employee.employee_id} via scripts/reset-pin.mjs`);
   console.log(`PIN reset for ${employee.name} (${employee.employee_id}): ${pin}`);
   process.exit(0);

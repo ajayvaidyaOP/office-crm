@@ -28,6 +28,10 @@ const hygieneRoutes = require('./routes/hygiene');
 const auditRoutes = require('./routes/audit');
 const webhookRoutes = require('./routes/webhooks');
 const integrationRoutes = require('./routes/integrations');
+const customFieldRoutes = require('./routes/customfields');
+const gdprRoutes = require('./routes/gdpr');
+const metricRoutes = require('./routes/metrics');
+const inboundRoutes = require('./routes/inbound');
 const { sseHandler } = require('./sse');
 
 const PORT = process.env.PORT || 3000;
@@ -56,11 +60,15 @@ const loginLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: 'Too many sign-in attempts. Please try again in 15 minutes.' },
 });
+// Configurable: offices whose users share one NAT/proxy IP can raise this.
+// Default stays conservative (2000 req / 15 min per IP).
+const API_RATE_LIMIT = Number(process.env.OFFICE_CRM_API_RATE_LIMIT || 2000);
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 2000,
+  limit: Number.isFinite(API_RATE_LIMIT) && API_RATE_LIMIT > 0 ? API_RATE_LIMIT : 2000,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
+  message: { error: 'Too many requests. Please slow down.' },
 });
 app.use('/api', apiLimiter);
 app.use('/api/auth/login', loginLimiter);
@@ -117,6 +125,10 @@ app.use('/api', hygieneRoutes);    // duplicate detection + merge + contact emai
 app.use('/api', auditRoutes);      // admin audit log
 app.use('/api', webhookRoutes);    // admin outbound webhook management
 app.use('/api', integrationRoutes); // admin integration status
+app.use('/api/custom-fields', customFieldRoutes); // admin-defined contact fields
+app.use('/api', gdprRoutes);         // GDPR: self export + admin contact anonymize
+app.use('/api', metricRoutes);       // admin operational metrics
+app.use('/api/inbound', inboundRoutes); // shared-secret inbound email bridge
 // Real-time SSE stream (chat pushes, targeted notifications). Token rides the
 // query channel because EventSource cannot set headers.
 app.get('/api/events', authenticate, sseHandler);
@@ -127,7 +139,7 @@ app.use('/api', (_req, res) => res.status(404).json({ error: 'Not found.' }));
 // Serve the built front-end (if present).
 // index.html is always revalidated (stale HTML = old buggy bundle in the
 // browser cache); hashed assets under /assets are cached immutably.
-const distDir = path.join(__dirname, '..', 'dist');
+const distDir = path.join(__dirname, '..', 'frontend', 'dist');
 if (fs.existsSync(distDir)) {
   app.use(
     express.static(distDir, {
