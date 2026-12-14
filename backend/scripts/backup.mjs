@@ -9,10 +9,13 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-const SRC = process.env.DB_FILE || 'data/office-crm.sqlite';
-const DEST_DIR = 'backups';
+// Resolve against the repo root regardless of where npm invoked us from.
+const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const SRC = process.env.DB_FILE || path.join(REPO_ROOT, 'data', 'office-crm.sqlite');
+const DEST_DIR = path.join(REPO_ROOT, 'backups');
 
 if (!fs.existsSync(SRC)) {
   console.error(`Database not found at ${SRC} — nothing to back up.`);

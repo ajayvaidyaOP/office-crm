@@ -43,7 +43,9 @@ function getCookie(req, name) {
 
 function signToken(employee) {
   return jwt.sign(
-    { sub: employee.id, eid: employee.employee_id, role: employee.role },
+    // token_version binds the token to the employee's current credential state;
+    // any PIN reset / logout-all bumps it and kills outstanding sessions.
+    { sub: employee.id, eid: employee.employee_id, role: employee.role, tv: employee.token_version ?? 0 },
     JWT_SECRET,
     { expiresIn: TOKEN_TTL }
   );
@@ -76,14 +78,19 @@ function authenticate(req, res, next) {
   if (!payload) return res.status(401).json({ error: 'Invalid or expired session.' });
 
   const employee = db
-    .prepare('SELECT id, employee_id, name, email, role, status FROM employees WHERE id = ?')
+    .prepare('SELECT id, employee_id, name, email, role, status, token_version, mfa_enabled FROM employees WHERE id = ?')
     .get(payload.sub);
   if (!employee) return res.status(401).json({ error: 'Account no longer exists.' });
   if (employee.status !== 'active') {
     return res.status(403).json({ error: 'This account has been deactivated.' });
   }
+  if ((payload.tv ?? 0) !== (employee.token_version ?? 0)) {
+    return res.status(401).json({ error: 'Session expired. Please sign in again.' });
+  }
 
-  req.employee = employee;
+  // Strip internal counters — routes may return req.employee to clients.
+  const { token_version, ...safeEmployee } = employee;
+  req.employee = safeEmployee;
   next();
 }
 
@@ -111,7 +118,8 @@ function requireMember(req, res, next) {
 
 function publicEmployee(row) {
   if (!row) return null;
-  const { pin_hash, ...rest } = row;
+  // Never leak credential material or internal counters to the client.
+  const { pin_hash, mfa_secret, ics_token_hash, token_version, ...rest } = row;
   return rest;
 }
 

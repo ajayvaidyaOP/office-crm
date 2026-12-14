@@ -203,6 +203,74 @@ CREATE TABLE IF NOT EXISTS webhooks (
       db.exec('CREATE INDEX IF NOT EXISTS idx_employees_ics ON employees(ics_token_hash)');
     },
   },
+  {
+    version: 7,
+    name: 'auth_hardening_custom_fields_audit_chain',
+    up(db) {
+      const crypto = require('crypto');
+      const empCols = new Set(db.prepare("SELECT name FROM pragma_table_info('employees')").all().map((c) => c.name));
+      if (!empCols.has('token_version')) {
+        db.exec('ALTER TABLE employees ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0');
+      }
+      if (!empCols.has('mfa_secret')) {
+        db.exec('ALTER TABLE employees ADD COLUMN mfa_secret TEXT');
+      }
+      if (!empCols.has('mfa_enabled')) {
+        db.exec('ALTER TABLE employees ADD COLUMN mfa_enabled INTEGER NOT NULL DEFAULT 0');
+      }
+      const contactCols = new Set(db.prepare("SELECT name FROM pragma_table_info('contacts')").all().map((c) => c.name));
+      if (!contactCols.has('custom_fields')) {
+        db.exec('ALTER TABLE contacts ADD COLUMN custom_fields TEXT'); // JSON object
+      }
+      db.exec(`
+CREATE TABLE IF NOT EXISTS custom_field_defs (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  entity        TEXT NOT NULL DEFAULT 'contact',
+  key           TEXT NOT NULL,
+  label         TEXT NOT NULL,
+  type          TEXT NOT NULL DEFAULT 'text',
+  options       TEXT,
+  required      INTEGER NOT NULL DEFAULT 0,
+  created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (entity, key)
+);
+      `);
+      const auditCols = new Set(db.prepare("SELECT name FROM pragma_table_info('audit_log')").all().map((c) => c.name));
+      if (!auditCols.has('prev_hash')) {
+        db.exec('ALTER TABLE audit_log ADD COLUMN prev_hash TEXT');
+      }
+      if (!auditCols.has('hash')) {
+        db.exec('ALTER TABLE audit_log ADD COLUMN hash TEXT');
+      }
+      // Backfill the hash chain over any pre-existing rows (genesis = no previous hash).
+      const rows = db.prepare('SELECT * FROM audit_log ORDER BY id ASC').all();
+      const update = db.prepare('UPDATE audit_log SET prev_hash = ?, hash = ? WHERE id = ?');
+      let prev = null;
+      for (const r of rows) {
+        if (r.hash) { prev = r.hash; continue; } // already chained (idempotent re-run)
+        const payload = auditPayload(r);
+        const h = crypto.createHash('sha256').update((prev || '') + '|' + payload).digest('hex');
+        update.run(prev, h, r.id);
+        prev = h;
+      }
+    },
+  },
+  {
+    version: 8,
+    name: 'mfa_recovery_codes',
+    up(db) {
+      db.exec(`
+CREATE TABLE IF NOT EXISTS employee_recovery_codes (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  employee_id   INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  code_hash     TEXT NOT NULL,
+  used_at       TEXT,
+  created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+      `);
+      db.exec('CREATE INDEX IF NOT EXISTS idx_recovery_codes_employee ON employee_recovery_codes(employee_id, used_at)');
+    },
+  },
 ];
 
 function normalizeRow(row) {
@@ -292,14 +360,55 @@ function addActivity(type, message, employeeId = null, contactId = null) {
  * Record an immutable entry in the audit log. Best-effort: audit failures
  * are logged but never break the request that triggered them.
  */
+/**
+ * Canonical payload for one audit row. Hash chain input — must stay stable.
+ * Order is fixed and `created_at` comes from the row itself.
+ */
+function auditPayload(row) {
+  return [
+    row.id,
+    row.actor_id ?? '',
+    row.actor_name ?? '',
+    row.action,
+    row.entity_type ?? '',
+    row.entity_id ?? '',
+    row.detail ?? '',
+    row.created_at,
+  ].join('|');
+}
+
+/** Recompute the whole chain; returns { ok, checked, brokenAt }. */
+function verifyAuditChain() {
+  const crypto = require('crypto');
+  const rows = db.prepare('SELECT * FROM audit_log ORDER BY id ASC').all();
+  let prev = null;
+  let checked = 0;
+  for (const r of rows) {
+    if (!r.hash) return { ok: false, checked, brokenAt: r.id, reason: 'missing hash' };
+    const h = crypto.createHash('sha256').update((prev || '') + '|' + auditPayload(r)).digest('hex');
+    if (r.hash !== h) return { ok: false, checked, brokenAt: r.id, reason: 'hash mismatch' };
+    if (r.prev_hash !== prev) return { ok: false, checked, brokenAt: r.id, reason: 'chain link broken' };
+    prev = r.hash;
+    checked++;
+  }
+  return { ok: true, checked };
+}
+
 function audit(actor, action, entityType = null, entityId = null, detail = null) {
   try {
     const actorId = actor && typeof actor === 'object' && actor.id ? actor.id : (typeof actor === 'number' ? actor : null);
     const actorName = actor && typeof actor === 'object' && actor.name ? actor.name : (typeof actor === 'string' ? actor : 'system');
-    db.prepare(
+    const info = db.prepare(
       `INSERT INTO audit_log (actor_id, actor_name, action, entity_type, entity_id, detail)
        VALUES (?, ?, ?, ?, ?, ?)`
     ).run(actorId, actorName, action, entityType, entityId, detail);
+    // Chain: read the row back (created_at is DB-generated), hash prev|payload.
+    const row = db.prepare('SELECT * FROM audit_log WHERE id = ?').get(info.lastInsertRowid);
+    const crypto = require('crypto');
+    const prevForThis = db.prepare('SELECT hash FROM audit_log WHERE id < ? AND hash IS NOT NULL ORDER BY id DESC LIMIT 1').get(row.id);
+    const prevHash = prevForThis ? prevForThis.hash : null;
+    const h = crypto.createHash('sha256').update((prevHash || '') + '|' + auditPayload(row)).digest('hex');
+    db.prepare('UPDATE audit_log SET prev_hash = ?, hash = ? WHERE id = ?').run(prevHash, h, row.id);
   } catch (err) {
     console.error('audit() failed:', err.message);
   }
@@ -451,4 +560,4 @@ function runSeed() {
   addActivity('system', 'Demo workspace seeded with sample team, contacts and deals.', adminId);
 }
 
-module.exports = { db, initDb, nextEmployeeId, addActivity, notify, audit, seed, withTransaction };
+module.exports = { db, initDb, nextEmployeeId, addActivity, notify, audit, verifyAuditChain, seed, withTransaction };

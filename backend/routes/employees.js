@@ -70,7 +70,7 @@ router.post('/:id/reset-pin', authenticate, requireRole('admin'), (req, res) => 
 
   const pin = generatePin();
   const pin_hash = bcrypt.hashSync(pin, 10);
-  db.prepare('UPDATE employees SET pin_hash = ? WHERE id = ?').run(pin_hash, id);
+  db.prepare('UPDATE employees SET pin_hash = ?, token_version = token_version + 1 WHERE id = ?').run(pin_hash, id);
   addActivity('employee', `${req.employee.name} reset PIN for ${employee.name}`, req.employee.id);
   audit(req.employee, 'employee.reset_pin', 'employee', employee.id, employee.employee_id);
 

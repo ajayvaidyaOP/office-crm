@@ -107,6 +107,13 @@ function qs(params) {
 export const api = {
   // auth
   login: (employeeId, pin) => req('POST', '/auth/login', { employeeId, pin }),
+  mfaVerify: (mfa_token, code) => req('POST', '/auth/mfa/verify', { mfa_token, code }),
+  mfaStatus: () => req('GET', '/auth/mfa/status'),
+  mfaEnroll: () => req('POST', '/auth/mfa/enroll'),
+  mfaEnable: (code) => req('POST', '/auth/mfa/enable', { code }),
+  mfaDisable: (pin) => req('POST', '/auth/mfa/disable', { pin }),
+  mfaRegenerateRecoveryCodes: () => req('POST', '/auth/mfa/recovery-codes'),
+  logoutAll: () => req('POST', '/auth/logout-all'),
   logout: () => req('POST', '/auth/logout'),
   me: () => req('GET', '/auth/me'),
   changePin: (currentPin, newPin) => req('POST', '/auth/change-pin', { currentPin, newPin }),
@@ -157,6 +164,31 @@ export const api = {
   deleteWebhook: (id) => req('DELETE', `/webhooks/${id}`),
   integrationStatus: () => req('GET', '/integrations/status'),
   search: (q) => req('GET', `/search?q=${encodeURIComponent(q)}`),
+
+  // custom fields (admin-defined contact attributes)
+  customFields: (entity = 'contact') => req('GET', `/custom-fields?entity=${encodeURIComponent(entity)}`),
+  createCustomField: (payload) => req('POST', '/custom-fields', payload),
+  deleteCustomField: (id) => req('DELETE', `/custom-fields/${id}`),
+
+  // GDPR: download everything the CRM holds about the caller
+  gdprExport: async () => {
+    const t = tokenStore.get();
+    const res = await fetch('/api/gdpr/export', {
+      headers: t ? { Authorization: `Bearer ${t}` } : {},
+      credentials: 'same-origin',
+    });
+    if (!res.ok) throw new Error('Export failed. Please try again.');
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'office-crm-export.json';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  },
+  anonymizeContact: (id) => req('POST', `/contacts/${id}/anonymize`),
 
   // notifications (persistent, cross-device) + dismiss-on-this-browser alerts stay in the bell
   notifications: () => req('GET', '/notifications'),

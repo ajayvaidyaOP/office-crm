@@ -7,6 +7,7 @@ const express = require('express');
 const router = express.Router();
 const { db, addActivity, withTransaction, audit } = require('../db');
 const { authenticate, requireMember } = require('../middleware');
+const { loadDefs, validateCustomFields, parseStored } = require('../customfields');
 
 const CONTACT_STATUSES = ['lead', 'prospect', 'customer', 'churned'];
 
@@ -34,12 +35,19 @@ function sendCsv(res, base, content) {
 
 // GET /api/export/contacts.csv
 router.get('/export/contacts.csv', authenticate, (req, res) => {
+  const cfDefs = loadDefs('contact');
   const rows = db
     .prepare(
-      `SELECT c.name, c.company, c.email, c.phone, c.status, c.tags, c.notes, e.name AS owner, c.created_at
+      `SELECT c.name, c.company, c.email, c.phone, c.status, c.tags, c.notes, e.name AS owner, c.created_at, c.custom_fields
        FROM contacts c LEFT JOIN employees e ON e.id = c.owner_id ORDER BY c.created_at DESC`
     )
-    .all();
+    .all()
+    .map((r) => {
+      const out = { ...r };
+      const cf = parseStored(r.custom_fields) || {};
+      for (const d of cfDefs) out[`cf_${d.key}`] = cf[d.key] ?? '';
+      return out;
+    });
   const csv = toCsv(rows, [
     { key: 'name', label: 'Name' },
     { key: 'company', label: 'Company' },
@@ -50,6 +58,7 @@ router.get('/export/contacts.csv', authenticate, (req, res) => {
     { key: 'notes', label: 'Notes' },
     { key: 'owner', label: 'Owner' },
     { key: 'created_at', label: 'Created' },
+    ...cfDefs.map((d) => ({ key: `cf_${d.key}`, label: d.label })),
   ]);
   addActivity('export', `${req.employee.name} exported contacts as CSV`, req.employee.id);
   sendCsv(res, 'contacts', csv);
@@ -122,6 +131,10 @@ router.post('/import/contacts', authenticate, requireMember, (req, res) => {
   const header = rows[0].map((h) => h.trim().toLowerCase());
   const col = (name) => header.indexOf(name);
   const idx = { name: col('name'), company: col('company'), email: col('email'), phone: col('phone'), status: col('status'), tags: col('tags'), notes: col('notes') };
+  // Custom-field columns match on key or label (case-insensitive).
+  const cfDefs = loadDefs('contact');
+  const cfIdx = cfDefs.map((d) => ({ def: d, at: header.indexOf(d.key.toLowerCase()) !== -1 ? header.indexOf(d.key.toLowerCase()) : header.indexOf(d.label.trim().toLowerCase()) }))
+    .filter((x) => x.at !== -1);
   if (idx.name === -1) return res.status(400).json({ error: 'CSV must include at least a "name" column.' });
 
   const existingEmails = new Set(
@@ -129,8 +142,8 @@ router.post('/import/contacts', authenticate, requireMember, (req, res) => {
   );
 
   const insert = db.prepare(
-    `INSERT INTO contacts (name, company, email, phone, owner_id, status, tags, notes)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO contacts (name, company, email, phone, owner_id, status, tags, notes, custom_fields)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
   let created = 0;
   let skipped = 0;
@@ -146,7 +159,18 @@ router.post('/import/contacts', authenticate, requireMember, (req, res) => {
         const email = get('email').toLowerCase();
         if (email && existingEmails.has(email)) { skipped += 1; continue; }
         const status = CONTACT_STATUSES.includes(get('status').toLowerCase()) ? get('status').toLowerCase() : 'lead';
-        insert.run(name, get('company') || null, email || null, get('phone') || null, req.employee.id, status, get('tags') || null, get('notes') || null);
+        let customFieldsJson = null;
+        if (cfIdx.length) {
+          const raw = {};
+          for (const { def, at } of cfIdx) {
+            const v = (r[at] || '').trim();
+            if (v !== '') raw[def.key] = v;
+          }
+          const cf = validateCustomFields('contact', raw);
+          if (!cf.ok) { errors.push(`Row ${i + 1}: ${cf.error}`); continue; }
+          customFieldsJson = cf.values ? JSON.stringify(cf.values) : null;
+        }
+        insert.run(name, get('company') || null, email || null, get('phone') || null, req.employee.id, status, get('tags') || null, get('notes') || null, customFieldsJson);
         existingEmails.add(email);
         created += 1;
       }
